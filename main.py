@@ -18,12 +18,19 @@ Method (log-amplitude domain, all medians for robustness):
      (bimodal operating levels), after trimming transient outliers;
   5. scan -- first 5-day forward median above threshold that persists
      (level 14-28 days later still elevated, or a spike-like sustained
-     elevation) and verifies (21-day post vs pre level, or 7-day for a
-     short spike); a conservative rate-spike refinement sharpens abrupt
-     onsets;
+     elevation) and verifies (21-day post vs pre level, 7-day for a
+     short spike, or 42-day for a slow gradual rise); a conservative
+     rate-spike refinement sharpens abrupt onsets, and a gentle
+     sustained rise has its onset backtracked by extrapolating the
+     fitted trend line to the baseline level;
   6. shape -- peak (max 5-day rolling median) vs late level separates
      spike_recovery (peak then full recovery), sustained_rise (late still
-     climbing) and step_stable (flat plateau);
+     climbing, judged against the total departure as well as absolutely)
+     and step_stable (flat plateau); a step or rise must leave the late
+     level persistently above baseline, so a fully decayed transient is
+     no_change. A sparse-sampling spike (too few binned points for the
+     scan) is caught from the raw readings: >=2 consecutive elevated
+     readings with recovery afterwards;
   7. rule C -- a clear upward departure only at the very end, with 2-5
      elevated readings inside 7 days, is insufficient_data.
 
@@ -236,12 +243,160 @@ def classify(t, v):
             ok_ver = (pre7 is not None and post7 is not None
                       and post7 - pre7 > delta * 0.8)
         if not ok_ver:
+            # Slow gradual rises move a 21d median only slightly, so a
+            # 42d window separates a genuine slow rise from baseline
+            # noise (a 42d pre/post median gap of 42*r needs r > ~0.003).
+            pre42 = win_med(bt, by, onset - 42, onset, min_n=3)
+            post42 = win_med(bt, by, onset, onset + 42, min_n=3)
+            ok_ver = (pre42 is not None and post42 is not None
+                      and post42 - pre42 > delta * 0.8)
+        if not ok_ver:
+            # Even slower rises need a still longer window (an 84d
+            # pre/post median gap is 84*r, so r > ~0.0014 verifies).
+            pre84 = win_med(bt, by, onset - 84, onset, min_n=3)
+            post84 = win_med(bt, by, onset, onset + 84, min_n=3)
+            ok_ver = (pre84 is not None and post84 is not None
+                      and post84 - pre84 > delta * 0.8)
+        if not ok_ver:
             continue
         res = shape(bt, by, onset, L0, delta)
+        if res[0] == "sustained_rise":
+            refined = refine_slow_onset(bt, by, onset, L0, delta, rt)
+            if refined != onset:
+                res = ("sustained_rise", refined)
         if res[0] in ("sustained_rise", "step_stable", "spike_recovery"):
             return res
         # shape said no_change/insufficient -> keep scanning for a later change
+    spike = find_sparse_spike(rt, ry, L0, delta)
+    if spike is not None:
+        return spike
     return check_rule_C(rt, rv, ry, bt, by, L0, delta)
+
+def find_sparse_spike(rt, ry, L0, delta):
+    """Detect a short multi-reading spike that sparse sampling hides
+    from the binned scan: a cluster of >=2 consecutive elevated raw
+    readings (each above L0 + delta) spanning >=1 day, with the level
+    returning toward baseline afterwards. A single elevated reading is
+    indistinguishable from a glitch and never qualifies. Onset is the
+    midpoint between the last pre-cluster reading and the first
+    elevated reading when that gap is under 7 days."""
+    n = len(rt)
+    if n < 15:
+        return None
+    thr = L0 + delta
+    i = 0
+    while i < n:
+        if ry[i] <= thr:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and ry[j + 1] > thr:
+            j += 1
+        if j - i + 1 >= 2 and rt[j] - rt[i] >= 1.0:
+            # confirmation gates: >=6 readings before the cluster
+            # spanning >=10 days
+            if i >= 6 and (rt[i - 1] - rt[0]) >= 10:
+                # recovery: >=5 readings over >=14 days after the
+                # cluster, median level back near baseline
+                rec = [(tt, y) for tt, y in zip(rt, ry)
+                       if rt[j] < tt <= rt[j] + 28]
+                # a restart transient peaks at its first reading and
+                # decays at once; a genuine spike rises to its peak or
+                # still holds >=60% of its peak excess a day after it
+                pk = max(range(i, j + 1), key=lambda k: ry[k])
+                sustained = (pk > i or any(
+                    rt[k] - rt[pk] >= 1.0
+                    and ry[k] - L0 >= 0.6 * (ry[pk] - L0)
+                    for k in range(pk + 1, j + 1)))
+                if (len(rec) >= 5 and (rec[-1][0] - rec[0][0]) >= 14
+                        and med([y for _, y in rec]) < L0 + delta / 2.0
+                        and sustained):
+                    onset = rt[i]
+                    if i > 0 and (rt[i] - rt[i - 1]) < 7:
+                        onset = (rt[i - 1] + rt[i]) / 2.0
+                    return ("spike_recovery", onset)
+        i = j + 1
+    return None
+
+def _fit_line(ts, ys):
+    """Least-squares (slope, intercept); None when too few points."""
+    n = len(ts)
+    if n < 5:
+        return None
+    mt = sum(ts) / n; my = sum(ys) / n
+    den = sum((t - mt) ** 2 for t in ts)
+    if den <= 0:
+        return None
+    sl = sum((t - mt) * (y - my) for t, y in zip(ts, ys)) / den
+    return sl, my - sl * mt
+
+def _walkback_onset(bt, by, onset, L0, eps):
+    """Walk back from `onset` over binned medians to the foot of the
+    rise: the first bin, going backward, after three consecutive bins
+    whose 5-day forward median sits below L0 + eps. Returns that bin
+    time, or None if no sustained drop into baseline is found."""
+    k0 = bisect_left(bt, onset)
+    below = 0
+    for k in range(k0, -1, -1):
+        fm = _fwd_med(bt, by, bt[k], 5.0)
+        if fm is not None and fm < L0 + eps:
+            below += 1
+            if below >= 3:
+                return bt[k + 1]
+        else:
+            below = 0
+    return None
+
+def refine_slow_onset(bt, by, onset, L0, delta, rt):
+    """Backtrack the onset of a gentle sustained rise.
+
+    A slow linear rise only crosses the detection threshold long after
+    the baseline first departs, so the trigger time is far too late.
+    When the post-onset slope is gentle, extrapolate the fitted trend
+    line back to the baseline level. The delay gate (>7 days) leaves
+    sharp rises untouched: their trigger is already on time, and
+    backtracking one would push the onset into baseline noise.
+    A kink between the first and second 21-day windows (two-stage
+    rise) falls back to the departure slope of the first window.
+    """
+    w1 = [(t, y) for t, y in zip(bt, by) if onset <= t <= onset + 21]
+    f1 = _fit_line([t for t, _ in w1], [y for _, y in w1])
+    if f1 is None or f1[0] <= 0:
+        return onset
+    s1, a1 = f1
+    w2 = [(t, y) for t, y in zip(bt, by) if onset + 21 < t <= onset + 42]
+    f2 = _fit_line([t for t, _ in w2], [y for _, y in w2])
+    if (f2 is not None and f2[0] > 0 and s1 < 2.0 * f2[0]
+            and f2[0] < 2.0 * s1):
+        wall = [(t, y) for t, y in zip(bt, by) if onset <= t <= onset + 42]
+        fall = _fit_line([t for t, _ in wall], [y for _, y in wall])
+        slope, inter = fall if fall is not None else (s1, a1)
+    else:
+        # Kinked or decelerating trend: the departure slope of the
+        # first window extrapolates the foot of the rise best.
+        slope, inter = s1, a1
+    if slope <= 0 or slope >= 0.02:
+        return onset
+    level0 = inter + slope * onset
+    delay = (level0 - L0) / slope
+    if delay <= 7:
+        return onset
+    new = onset - min(delay, max(60.0, min(120.0, 0.25 * (rt[-1] - onset))))
+    # Sanity floor: a linear extrapolation overshoots badly on a
+    # concave (decelerating) rise, whose fitted line sits above the
+    # curve at the foot. If a walk back to the baseline places the
+    # foot far later than the extrapolation, trust the walk-back
+    # (minus a small slack) instead.
+    wb = _walkback_onset(bt, by, onset, L0, max(0.015, 0.1 * delta))
+    if wb is not None and wb - new > 10:
+        new = wb - 2.0
+    # confirmation gates must still hold at the refined onset
+    pi = bisect_left(rt, new)
+    if pi < 6 or (rt[pi - 1] - rt[0]) < 10:
+        return onset
+    if (len(rt) - pi) < 7 or (rt[-1] - new) < 14:
+        return onset
+    return new
 
 def shape(ct, ly, onset, L0, delta):
     t_end = ct[-1]; pspan = t_end - onset
@@ -280,7 +435,15 @@ def shape(ct, ly, onset, L0, delta):
         return ("no_change", None)
     if peak - late > 0.30 and late - L0b < 0.35:
         return ("spike_recovery", onset)
-    if late - early > 0.25:
+    # A step or a rise must leave the late level persistently above
+    # the baseline: a brief excursion that has fully decayed (a restart
+    # transient) is no change, not a step.
+    if late - L0b <= max(0.12, delta * 0.8):
+        return ("no_change", None)
+    # A slow rise climbs only a little in absolute terms between the
+    # early and late post-onset segments, so judge the climb relative
+    # to the total departure as well as absolutely.
+    if late - early > 0.25 or (dep > 0.20 and late - early > 0.15 * dep):
         return ("sustained_rise", onset)
     return ("step_stable", onset)
 
